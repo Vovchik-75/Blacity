@@ -1,0 +1,1059 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>БОБЧИК</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;touch-action:none;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;}
+  canvas{display:block;background:#000;image-rendering:pixelated;image-rendering:crisp-edges;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="800" height="800"></canvas></div>
+<script>
+(() => {
+'use strict';
+
+/* ============================================================
+   БАЗА
+   ============================================================ */
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = 800, H = 800, FLOOR_Y = 740, GRAV = 0.7;
+
+function resize(){
+  const s = Math.min(window.innerWidth, window.innerHeight) * 0.98;
+  cv.style.width = s + 'px';
+  cv.style.height = s + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ============================================================
+   ПИКСЕЛЬНЫЙ ТЕКСТ
+   ============================================================ */
+const textCache = new Map();
+function getTextCanvas(text, color){
+  const key = color + '|' + text;
+  if (textCache.has(key)) return textCache.get(key);
+  if (textCache.size > 600) textCache.clear();
+  const base = 11;
+  const tmp = document.createElement('canvas');
+  const t1 = tmp.getContext('2d');
+  t1.font = base + 'px "Courier New", monospace';
+  const w = Math.max(1, Math.ceil(t1.measureText(text).width));
+  tmp.width = w + 2;
+  tmp.height = base + 6;
+  const t2 = tmp.getContext('2d');
+  t2.font = base + 'px "Courier New", monospace';
+  t2.fillStyle = color;
+  t2.textBaseline = 'top';
+  t2.fillText(text, 1, 2);
+  textCache.set(key, tmp);
+  return tmp;
+}
+function drawText(text, x, y, scale, color, align){
+  scale = scale || 2; color = color || '#fff'; align = align || 'center';
+  const c = getTextCanvas(text, color);
+  const w = c.width * scale, h = c.height * scale;
+  let dx = x;
+  if (align === 'center') dx = x - w / 2;
+  else if (align === 'right') dx = x - w;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(c, Math.round(dx), Math.round(y - h / 2), w, h);
+  return w;
+}
+
+/* ============================================================
+   УТИЛИТЫ
+   ============================================================ */
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+function overlap(a, b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+function circleRect(c, r){
+  const cx = clamp(c.x, r.x, r.x + r.w);
+  const cy = clamp(c.y, r.y, r.y + r.h);
+  const dx = c.x - cx, dy = c.y - cy;
+  return dx * dx + dy * dy <= c.r * c.r;
+}
+function box(x, y, w, h, fill, stroke, lw){
+  fill = fill === undefined ? '#000' : fill;
+  stroke = stroke === undefined ? '#fff' : stroke;
+  lw = lw || 2;
+  if (fill){ ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
+  if (stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.strokeRect(x + lw / 2, y + lw / 2, w - lw, h - lw); }
+}
+function fmt(t){
+  if (t === null || t === undefined) return '--:--.--';
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  const c = Math.floor((t * 100) % 100);
+  return String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0') + '.' + String(c).padStart(2,'0');
+}
+
+/* ============================================================
+   ВВОД — ТЕЛЕФОН (тач-кнопки) + клавиатура для теста на ПК
+   ============================================================ */
+const keys = {};
+const pressed = new Set();
+
+// --- виртуальные кнопки ---
+const padLeft  = { x: 60,  y: 560, w: 70, h: 70, label: '◀' };
+const padRight = { x: 160, y: 560, w: 70, h: 70, label: '▶' };
+const padUp    = { x: 110, y: 470, w: 70, h: 70, label: '▲' };
+const btnB     = { x: 670, y: 470, w: 70, h: 70, label: 'B' }; // рывок (верхняя)
+const btnA     = { x: 670, y: 560, w: 70, h: 70, label: 'A' }; // атака (нижняя)
+const TOUCH_BTNS = [padLeft, padRight, padUp, btnB, btnA];
+
+const touchState = { left:false, right:false, up:false, a:false, b:false };
+let activeTouches = [];
+
+function drawTouchBtn(b){
+  ctx.fillStyle = '#000';
+  ctx.fillRect(b.x, b.y, b.w, b.h);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(b.x + 2, b.y + 2, b.w - 4, b.h - 4);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 28px "Courier New", monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 2);
+}
+function drawTouchControls(){
+  drawTouchBtn(padLeft);
+  drawTouchBtn(padRight);
+  drawTouchBtn(padUp);
+  drawTouchBtn(btnB);
+  drawTouchBtn(btnA);
+}
+function handleTouches(){
+  touchState.left = touchState.right = touchState.up = touchState.a = touchState.b = false;
+  for (const t of activeTouches){
+    for (const b of TOUCH_BTNS){
+      if (t.x >= b.x && t.x <= b.x + b.w && t.y >= b.y && t.y <= b.y + b.h){
+        if (b === padLeft)  touchState.left  = true;
+        if (b === padRight) touchState.right = true;
+        if (b === padUp)    touchState.up    = true;
+        if (b === btnA)     touchState.a     = true;
+        if (b === btnB)     touchState.b     = true;
+      }
+    }
+  }
+}
+function mpos(e){
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = mpos(e);
+  activeTouches.push({ id: e.pointerId, x: p.x, y: p.y });
+  handleTouches();
+});
+cv.addEventListener('pointermove', e => {
+  const p = mpos(e);
+  const t = activeTouches.find(t => t.id === e.pointerId);
+  if (t){ t.x = p.x; t.y = p.y; handleTouches(); }
+});
+cv.addEventListener('pointerup', e => {
+  activeTouches = activeTouches.filter(t => t.id !== e.pointerId);
+  handleTouches();
+});
+cv.addEventListener('pointercancel', e => {
+  activeTouches = activeTouches.filter(t => t.id !== e.pointerId);
+  handleTouches();
+});
+cv.style.touchAction = 'none';
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if ([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(k)) e.preventDefault();
+  if (!keys[k]) pressed.add(k);
+  keys[k] = true;
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+function anyKey(list){ return list.some(k => keys[k]); }
+
+/* ============================================================
+   СОХРАНЕНИЯ
+   ============================================================ */
+let records = { logo: null, ti: null, roven: null };
+let defeated = { logo: false, ti: false, roven: false };
+try {
+  const s = localStorage.getItem('bobchik_records');
+  if (s) records = Object.assign(records, JSON.parse(s));
+  const d = localStorage.getItem('bobchik_defeated');
+  if (d) defeated = Object.assign(defeated, JSON.parse(d));
+} catch(e){}
+function saveRecords(){ try{ localStorage.setItem('bobchik_records', JSON.stringify(records)); }catch(e){} }
+function saveDefeated(){ try{ localStorage.setItem('bobchik_defeated', JSON.stringify(defeated)); }catch(e){} }
+
+/* ============================================================
+   СОСТОЯНИЕ ИГРЫ
+   ============================================================ */
+const G = {
+  state: 'menu', menuSel: 0, room: 0, players: [], boss: null,
+  bullets: [], ebullets: [], particles: [], solids: [], secrets: [],
+  door: null, runTime: 0, bossTime: 0, twoPlayer: false,
+  msg: '', msgT: 0, paused: false, pauseSel: 0,
+  dialog: null, dialogIdx: 0, dialogChar: 0, dialogTimer: 0,
+  respawnT: 0, flashT: 0, redLineHit: false, secretsFound: 0,
+  victory: false, finalTime: 0, titleClicks: 0, roomDecor: [],
+};
+function toast(t, d){ G.msg = t; G.msgT = d || 200; }
+
+/* ============================================================
+   ИГРОК
+   ============================================================ */
+function createPlayer(index, x, y){
+  return {
+    index, x, y, w: 22, h: 30, vx: 0, vy: 0,
+    hp: 3, maxHp: 3, onGround: false, facing: 1,
+    shootCd: 0, dashCd: 0, dashT: 0, dashVX: 0, dashVY: 0,
+    invuln: 0, anim: 0,
+    fill: index === 0 ? '#000' : '#fff',
+    stroke: index === 0 ? '#fff' : '#000',
+  };
+}
+
+function getControls(p){
+  if (!G.twoPlayer){
+    return {
+      left:  ['arrowleft'], right: ['arrowright'], jump: ['arrowup', ' '],
+      touchLeft:  () => touchState.left,
+      touchRight: () => touchState.right,
+      touchJump:  () => touchState.up,
+      touchAttack:() => touchState.a,
+      touchDash:  () => touchState.b,
+      useMouse: false,
+    };
+  }
+  if (p.index === 0){
+    return { left:['a'], right:['d'], jump:['w'], shootKey:'e', dashKey:'r', useMouse:false };
+  }
+  return { left:['arrowleft'], right:['arrowright'], jump:['arrowup'],
+           shootKey:'k', dashKey:'l', useMouse:false };
+}
+
+function moveEntity(e, solids){
+  e.x += e.vx;
+  for (const s of solids){
+    if (overlap(e, s)){
+      if (e.vx > 0) e.x = s.x - e.w;
+      else if (e.vx < 0) e.x = s.x + s.w;
+      e.vx = 0;
+    }
+  }
+  e.y += e.vy;
+  e.onGround = false;
+  for (const s of solids){
+    if (overlap(e, s)){
+      if (e.vy > 0){ e.y = s.y - e.h; e.onGround = true; }
+      else if (e.vy < 0){ e.y = s.y + s.h; }
+      e.vy = 0;
+    }
+  }
+}
+
+function burst(x, y, n, color){
+  for (let i = 0; i < n; i++){
+    const a = Math.random() * Math.PI * 2, s = rnd(1, 5.5);
+    G.particles.push({
+      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: rnd(15, 35), max: 35, size: rnd(2, 5), color: color || '#fff'
+    });
+  }
+}
+
+function shootAt(p, tx, ty){
+  const dx = tx - (p.x + p.w / 2), dy = ty - (p.y + p.h / 2);
+  const d = Math.hypot(dx, dy) || 1;
+  if (Math.abs(dx) > 0.5) p.facing = Math.sign(dx);
+  G.bullets.push({
+    x: p.x + p.w / 2, y: p.y + p.h / 2,
+    vx: dx / d * 12, vy: dy / d * 12,
+    r: 4, life: 110, dmg: 5
+  });
+  burst(p.x + p.w / 2 + p.facing * 12, p.y + p.h / 2, 2, '#fff');
+}
+
+function updatePlayer(p){
+  if (p.hp <= 0) return;
+  const c = getControls(p);
+  const left  = anyKey(c.left)  || (c.touchLeft  ? c.touchLeft()  : false);
+  const right = anyKey(c.right) || (c.touchRight ? c.touchRight() : false);
+  const jump  = anyKey(c.jump)  || (c.touchJump  ? c.touchJump()  : false);
+
+  if (p.dashCd > 0) p.dashCd--;
+  if (p.dashT > 0) p.dashT--;
+  if (p.shootCd > 0) p.shootCd--;
+  if (p.invuln > 0) p.invuln--;
+  p.anim++;
+
+  let moveDir = 0;
+  if (left) moveDir -= 1;
+  if (right) moveDir += 1;
+  if (moveDir !== 0) p.facing = moveDir;
+
+  let wantDash = false;
+  if (c.dashKey && pressed.has(c.dashKey)) wantDash = true;
+  if (c.touchDash && c.touchDash()) wantDash = true;
+  if (wantDash && p.dashCd <= 0){
+    p.dashT = 10; p.dashCd = 45;
+    p.dashVX = (moveDir !== 0 ? moveDir : p.facing) * 14;
+    burst(p.x + p.w / 2, p.y + p.h / 2, 7, '#fff');
+  }
+
+  if (p.dashT > 0){
+    p.vx = p.dashVX;
+    p.vy = 0;
+  } else {
+    p.vx = moveDir * 4.2;
+    p.vy += GRAV;
+    if (p.vy > 18) p.vy = 18;
+    if (jump && p.onGround){ p.vy = -13; p.onGround = false; }
+    if (!jump && p.vy < -5) p.vy = -5;
+  }
+
+  moveEntity(p, G.solids);
+
+  let wantShoot = false;
+  if (c.shootKey && keys[c.shootKey]) wantShoot = true;
+  if (c.touchAttack && c.touchAttack()) wantShoot = true;
+  if (wantShoot && p.shootCd <= 0){
+    p.shootCd = 10;
+    shootAt(p, p.x + p.w / 2 + p.facing * 120, p.y + p.h / 2);
+  }
+}
+
+function hurtPlayer(p){
+  if (p.invuln > 0 || p.hp <= 0) return;
+  p.hp--;
+  p.invuln = 85;
+  burst(p.x + p.w / 2, p.y + p.h / 2, 14, '#fff');
+  if (p.hp <= 0){ G.flashT = 25; G.respawnT = 45; }
+}
+
+/* ============================================================
+   БОССЫ
+   ============================================================ */
+function createBoss(type){
+  const b = {
+    type, x: 0, y: 0, w: 0, h: 0, vx: 0, vy: 0,
+    hp: 0, maxHp: 0, t: 0, st: 'idle', stT: 0, st2: 0,
+    flash: 0, dying: false, deathT: 0, face: -1, dashDir: 1, name: ''
+  };
+  if (type === 'logo'){
+    b.w = 60; b.h = 84; b.maxHp = 110; b.name = 'ЛОГО';
+    b.x = 370; b.y = FLOOR_Y - b.h;
+    setSt(b, 'idle', 60);
+  } else if (type === 'ti'){
+    b.w = 64; b.h = 64; b.maxHp = 140; b.name = 'ТИ';
+    b.x = 368; b.y = 300;
+    setSt(b, 'float', 110);
+  } else {
+    b.w = 52; b.h = 40; b.maxHp = 170; b.name = 'РОВЕНЬ';
+    b.x = 374; b.y = FLOOR_Y - b.h;
+    setSt(b, 'run', 60);
+  }
+  b.hp = b.maxHp;
+  return b;
+}
+function setSt(b, st, t){ b.st = st; b.stT = t; b.st2 = 0; }
+function nearestPlayer(b){
+  let best = null, bd = 1e9;
+  for (const p of G.players){
+    if (p.hp <= 0) continue;
+    const d = Math.abs(p.x - b.x) + Math.abs(p.y - b.y);
+    if (d < bd){ bd = d; best = p; }
+  }
+  return best;
+}
+function fanShot(b, target, count, spread, speed){
+  speed = speed || 5;
+  const ang = Math.atan2(
+    target.y + target.h / 2 - (b.y + b.h / 2),
+    target.x + target.w / 2 - (b.x + b.w / 2)
+  );
+  for (let i = 0; i < count; i++){
+    const a = ang + (i - (count - 1) / 2) * spread;
+    G.ebullets.push({
+      x: b.x + b.w / 2, y: b.y + b.h / 2,
+      vx: Math.cos(a) * speed, vy: Math.sin(a) * speed,
+      r: 6, life: 420
+    });
+  }
+}
+function updateLogo(b, target){
+  const px = target.x + target.w / 2, bx = b.x + b.w / 2;
+  const dir = px > bx ? 1 : -1;
+  b.face = dir;
+  if (b.st === 'idle'){
+    b.vx = dir * 1.5;
+    if (b.stT <= 0) setSt(b, 'tele', 38);
+  } else if (b.st === 'tele'){
+    b.vx = 0;
+    if (b.stT <= 0){ setSt(b, 'dash', 30); b.dashDir = dir; }
+  } else if (b.st === 'dash'){
+    b.vx = b.dashDir * 18;
+    if (b.t % 2 === 0) burst(b.x + b.w / 2, b.y + b.h / 2, 1, '#fff');
+    if (b.stT <= 0 || b.x <= 10 || b.x + b.w >= W - 10) setSt(b, 'recover', 48);
+  } else if (b.st === 'recover'){
+    b.vx = 0;
+    if (b.stT <= 0) setSt(b, 'idle', 65 + Math.random() * 55);
+  }
+  b.x += b.vx;
+  b.x = clamp(b.x, 10, W - 10 - b.w);
+  b.y = FLOOR_Y - b.h;
+}
+function updateTi(b, target){
+  if (b.st === 'float'){
+    b.x += Math.sin(b.t * 0.04) * 2.6;
+    b.y += Math.cos(b.t * 0.06) * 1.4;
+    b.x = clamp(b.x, 40, W - 40 - b.w);
+    b.y = clamp(b.y, 80, 470);
+    if (b.stT <= 0){
+      b.x = rnd(70, W - 70 - b.w);
+      b.y = rnd(80, 400);
+      burst(b.x + b.w / 2, b.y + b.h / 2, 14, '#fff');
+      const pick = ['fan','rain','aim'][Math.floor(Math.random() * 3)];
+      setSt(b, pick, 12);
+    }
+  } else if (b.st === 'fan'){
+    if (b.stT <= 0){
+      fanShot(b, target, 7, 0.26, 5.2);
+      b.st2++;
+      if (b.st2 >= 3) setSt(b, 'float', 85);
+      else b.stT = 26;
+    }
+  } else if (b.st === 'rain'){
+    if (b.stT <= 0){
+      for (let i = 0; i < 3; i++){
+        G.ebullets.push({ x: rnd(40, W - 40), y: 50, vx: rnd(-0.7, 0.7), vy: 4.4, r: 6, life: 420 });
+      }
+      b.st2++;
+      if (b.st2 >= 8) setSt(b, 'float', 85);
+      else b.stT = 9;
+    }
+  } else if (b.st === 'aim'){
+    if (b.stT <= 0){
+      fanShot(b, target, 1, 0, 7);
+      b.st2++;
+      if (b.st2 >= 3) setSt(b, 'float', 80);
+      else b.stT = 24;
+    }
+  }
+}
+function updateRoven(b, target){
+  const px = target.x + target.w / 2, bx = b.x + b.w / 2;
+  const dir = px > bx ? 1 : -1;
+  b.face = dir;
+  if (b.st === 'run'){
+    b.vx = dir * 3.4;
+    if (b.stT <= 0){
+      if (Math.random() < 0.55) setSt(b, 'tele', 20);
+      else setSt(b, 'shoot', 16);
+    }
+  } else if (b.st === 'tele'){
+    b.vx = 0;
+    if (b.stT <= 0){ setSt(b, 'dash', 24); b.dashDir = dir; }
+  } else if (b.st === 'dash'){
+    b.vx = b.dashDir * 24;
+    if (b.t % 2 === 0) burst(b.x + b.w / 2, b.y + b.h / 2, 1, '#fff');
+    if (b.stT <= 0 || b.x <= 10 || b.x + b.w >= W - 10) setSt(b, 'recover', 28);
+  } else if (b.st === 'shoot'){
+    b.vx = 0;
+    if (b.stT <= 0){ fanShot(b, target, 3, 0.17, 6); setSt(b, 'recover', 38); }
+  } else if (b.st === 'recover'){
+    b.vx = 0;
+    if (b.stT <= 0) setSt(b, 'run', 45 + Math.random() * 45);
+  }
+  b.x += b.vx;
+  b.x = clamp(b.x, 10, W - 10 - b.w);
+  b.y = FLOOR_Y - b.h;
+}
+function updateBoss(){
+  const b = G.boss;
+  if (!b) return;
+  if (b.dying){
+    b.deathT--;
+    if (b.deathT % 5 === 0) burst(b.x + rnd(0, b.w), b.y + rnd(0, b.h), 3, '#fff');
+    if (b.deathT <= 0) nextRoom();
+    return;
+  }
+  b.t++;
+  if (b.flash > 0) b.flash--;
+  b.stT--;
+  const target = nearestPlayer(b);
+  if (!target) return;
+  if (b.type === 'logo') updateLogo(b, target);
+  else if (b.type === 'ti') updateTi(b, target);
+  else updateRoven(b, target);
+  for (const p of G.players){
+    if (p.hp > 0 && overlap(p, b)) hurtPlayer(p);
+  }
+}
+function damageBoss(d){
+  const b = G.boss;
+  if (!b || b.dying) return;
+  b.hp -= d; b.flash = 4;
+  if (b.hp <= 0){
+    b.hp = 0; b.dying = true; b.deathT = 80;
+    burst(b.x + b.w / 2, b.y + b.h / 2, 40, '#fff');
+    const key = b.type;
+    const t = G.bossTime / 60;
+    let newRec = false;
+    if (records[key] === null || t < records[key]){ records[key] = t; newRec = true; }
+    defeated[key] = true;
+    saveRecords(); saveDefeated();
+    G.players.forEach(p => {
+      p.maxHp = Math.min(6, p.maxHp + 1);
+      p.hp = p.maxHp;
+      p.invuln = 90;
+    });
+    toast(newRec ? 'БОСС ПОВЕРЖЕН! НОВЫЙ РЕКОРД! +1 ♥' : 'БОСС ПОВЕРЖЕН! +1 ♥', 220);
+  }
+}
+
+/* ============================================================
+   КОМНАТЫ
+   ============================================================ */
+function buildRoom(idx){
+  const solids = [];
+  const decor = [];
+  const secrets = [];
+  let boss = null;
+  let door = null;
+
+  solids.push({ x: -60, y: 0, w: 60, h: H, vis: 'none' });
+  solids.push({ x: W, y: 0, w: 60, h: H, vis: 'none' });
+  solids.push({ x: 0, y: FLOOR_Y, w: W, h: H - FLOOR_Y, vis: 'floor' });
+
+  if (idx === 0){
+    const plats = [
+      { x: 240, y: 600, w: 130, h: 16 },
+      { x: 440, y: 470, w: 130, h: 16 },
+      { x: 250, y: 350, w: 130, h: 16 },
+    ];
+    plats.forEach(p => solids.push(Object.assign({ vis: 'plat' }, p)));
+    door = { x: 720, y: 660, w: 60, h: 80 };
+    secrets.push({ x: 255, y: 240, w: 120, h: 110, text: 'СЕКРЕТ: «БОБЧИК БЫЛ ЗДЕСЬ. 2007»', found: false });
+  }
+  if (idx === 1){
+    const plats = [
+      { x: 120, y: 560, w: 160, h: 16 },
+      { x: 520, y: 560, w: 160, h: 16 },
+      { x: 320, y: 400, w: 160, h: 16 },
+    ];
+    plats.forEach(p => solids.push(Object.assign({ vis: 'plat' }, p)));
+    boss = createBoss('logo');
+    secrets.push({ x: 340, y: 320, w: 120, h: 78, text: 'СЕКРЕТ: «ЛОГО КОГДА-ТО БЫЛ ТВОИМ ДРУГОМ»', found: false });
+  }
+  if (idx === 2){
+    const plats = [
+      { x: 70,  y: 620, w: 140, h: 16 },
+      { x: 300, y: 560, w: 140, h: 16 },
+      { x: 590, y: 620, w: 140, h: 16 },
+      { x: 160, y: 450, w: 120, h: 16 },
+      { x: 520, y: 450, w: 120, h: 16 },
+      { x: 660, y: 360, w: 110, h: 16 },
+      { x: 290, y: 300, w: 140, h: 16 },
+    ];
+    plats.forEach(p => solids.push(Object.assign({ vis: 'plat' }, p)));
+    boss = createBoss('ti');
+    secrets.push({ x: 680, y: 285, w: 90, h: 75, text: 'СЕКРЕТ: «ТИ НЕ ВЫБИРАЛ, КЕМ СТАТЬ»', found: false });
+  }
+  if (idx === 3){
+    const bossH = 40;
+    const ceilH = FLOOR_Y - bossH * 2 - 10;
+    solids.push({ x: 0, y: 0, w: W, h: ceilH, vis: 'ceil' });
+    const plats = [
+      { x: 90,  y: 685, w: 110, h: 12 },
+      { x: 600, y: 685, w: 110, h: 12 },
+    ];
+    plats.forEach(p => solids.push(Object.assign({ vis: 'plat' }, p)));
+    boss = createBoss('roven');
+    secrets.push({ x: 10, y: 655, w: 70, h: 85, text: 'СЕКРЕТ: «РОВЕНЬ РЕВНУЕТ. РОВЕНЬ РЕВНУЕТ.»', found: false });
+  }
+  if (idx === 4){
+    const plats = [
+      { x: 60,  y: 660, w: 80, h: 14 },
+      { x: 230, y: 610, w: 70, h: 14 },
+      { x: 380, y: 560, w: 60, h: 14 },
+      { x: 530, y: 510, w: 60, h: 14 },
+      { x: 690, y: 460, w: 70, h: 14 },
+      { x: 560, y: 380, w: 55, h: 14 },
+      { x: 400, y: 330, w: 55, h: 14 },
+      { x: 240, y: 280, w: 55, h: 14 },
+      { x: 90,  y: 230, w: 55, h: 14 },
+      { x: 230, y: 170, w: 50, h: 14 },
+      { x: 380, y: 120, w: 50, h: 14 },
+      { x: 540, y: 90,  w: 55, h: 14 },
+    ];
+    plats.forEach(p => solids.push(Object.assign({ vis: 'plat' }, p)));
+    secrets.push({ x: 545, y: 20, w: 60, h: 65, text: 'СЕКРЕТ: «РЫЖИЙ ГОРДИТСЯ ТОБОЙ»', found: false });
+  }
+
+  G.solids = solids;
+  G.decor = decor;
+  G.secrets = secrets;
+  G.boss = boss;
+  G.door = door;
+  G.bullets = [];
+  G.ebullets = [];
+  G.particles = [];
+  G.bossTime = 0;
+  G.redLineHit = false;
+  G.room = idx;
+}
+function loadRoom(idx){
+  buildRoom(idx);
+  G.players.forEach((p, i) => {
+    p.x = 60 + i * 46;
+    p.y = FLOOR_Y - p.h;
+    p.vx = 0; p.vy = 0;
+    p.hp = p.maxHp;
+    p.invuln = 70;
+    p.dashT = 0; p.dashCd = 0; p.shootCd = 0;
+  });
+}
+function resetFight(){
+  buildRoom(G.room);
+  G.players.forEach((p, i) => {
+    p.x = 60 + i * 46;
+    p.y = FLOOR_Y - p.h;
+    p.vx = 0; p.vy = 0;
+    p.hp = p.maxHp;
+    p.invuln = 90;
+    p.dashT = 0; p.dashCd = 0; p.shootCd = 0;
+  });
+  toast('ВОЗРОЖДЕНИЕ...', 90);
+}
+function nextRoom(){
+  if (G.room >= 4){ startFinalDialogue(); return; }
+  loadRoom(G.room + 1);
+  toast('КОМНАТА ' + (G.room + 1), 110);
+}
+
+/* ============================================================
+   ДИАЛОГ
+   ============================================================ */
+const FINAL_DIALOG = [
+  { who: 'РЫЖИЙ',  text: 'Бобчик... ты дошёл. Я знал, что ты сможешь.' },
+  { who: 'БОБЧИК', text: 'Рыжий! Я думал, тебя стёрли вместе с остальными.' },
+  { who: 'РЫЖИЙ',  text: 'Меня не стереть. Я — линия. Я был здесь до первого пикселя.' },
+  { who: 'БОБЧИК', text: 'Лого, Ти и Ровень... они просто охраняли тебя?' },
+  { who: 'РЫЖИЙ',  text: 'Они охраняли ТЕБЯ от меня. Прости, что пришлось пройти через них.' },
+  { who: 'БОБЧИК', text: 'И что теперь?' },
+  { who: 'РЫЖИЙ',  text: 'Теперь ты свободен. Иди, Бобчик. Экран большой.' },
+  { who: 'РЫЖИЙ',  text: '...и да, секреток ты нашёл не все. ;)' },
+];
+function startFinalDialogue(){
+  G.state = 'dialogue';
+  G.dialog = FINAL_DIALOG;
+  G.dialogIdx = 0;
+  G.dialogChar = 0;
+  G.dialogTimer = 0;
+}
+function updateDialogue(){
+  const line = G.dialog[G.dialogIdx];
+  if (!line) return;
+  G.dialogTimer++;
+  if (G.dialogChar < line.text.length){
+    G.dialogChar += 1.2;
+    if (G.dialogChar > line.text.length) G.dialogChar = line.text.length;
+  }
+  const advance = pressed.has('enter') || pressed.has(' ') || (touchState.a || touchState.b);
+  if (advance){
+    if (G.dialogChar < line.text.length){
+      G.dialogChar = line.text.length;
+    } else {
+      G.dialogIdx++;
+      G.dialogChar = 0;
+      if (G.dialogIdx >= G.dialog.length){
+        G.victory = true;
+        G.finalTime = G.runTime / 60;
+        G.state = 'win';
+      }
+    }
+  }
+}
+
+/* ============================================================
+   ИГРОВОЙ ЦИКЛ
+   ============================================================ */
+function updatePlay(){
+  if (G.flashT > 0) G.flashT--;
+  if (G.respawnT > 0){
+    G.respawnT--;
+    if (G.respawnT === 0) resetFight();
+    return;
+  }
+  if (pressed.has('escape') || pressed.has('p')){
+    G.paused = true;
+    G.pauseSel = 0;
+    return;
+  }
+  G.runTime++;
+  if (G.boss && !G.boss.dying) G.bossTime++;
+
+  for (const p of G.players) updatePlayer(p);
+  updateBoss();
+
+  for (let i = G.bullets.length - 1; i >= 0; i--){
+    const b = G.bullets[i];
+    b.x += b.vx; b.y += b.vy; b.life--;
+    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < -20 || b.y > H + 20){
+      G.bullets.splice(i, 1); continue;
+    }
+    let hit = false;
+    for (const s of G.solids){
+      if (s.vis === 'none') continue;
+      if (b.x > s.x && b.x < s.x + s.w && b.y > s.y && b.y < s.y + s.h){ hit = true; break; }
+    }
+    if (hit){ burst(b.x, b.y, 4, '#fff'); G.bullets.splice(i, 1); continue; }
+    const boss = G.boss;
+    if (boss && !boss.dying &&
+        b.x > boss.x && b.x < boss.x + boss.w &&
+        b.y > boss.y && b.y < boss.y + boss.h){
+      damageBoss(b.dmg);
+      burst(b.x, b.y, 6, '#fff');
+      G.bullets.splice(i, 1);
+    }
+  }
+
+  for (let i = G.ebullets.length - 1; i >= 0; i--){
+    const b = G.ebullets[i];
+    b.x += b.vx; b.y += b.vy; b.life--;
+    if (b.life <= 0 || b.x < -30 || b.x > W + 30 || b.y > H + 30){
+      G.ebullets.splice(i, 1); continue;
+    }
+    let dead = false;
+    for (const p of G.players){
+      if (p.hp <= 0) continue;
+      if (p.invuln <= 0 && circleRect(b, p)){ hurtPlayer(p); burst(b.x, b.y, 8, '#fff'); dead = true; break; }
+    }
+    if (dead) G.ebullets.splice(i, 1);
+  }
+
+  for (let i = G.particles.length - 1; i >= 0; i--){
+    const p = G.particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.life--;
+    if (p.life <= 0) G.particles.splice(i, 1);
+  }
+
+  for (const s of G.secrets){
+    if (s.found) continue;
+    for (const p of G.players){
+      if (p.hp > 0 && overlap(p, s)){
+        s.found = true;
+        G.secretsFound++;
+        toast(s.text, 280);
+        burst(s.x + s.w / 2, s.y + s.h / 2, 20, '#fff');
+        break;
+      }
+    }
+  }
+
+  if (G.door){
+    for (const p of G.players){
+      if (p.hp > 0 && overlap(p, G.door)){ nextRoom(); return; }
+    }
+  }
+
+  if (G.room === 4 && !G.redLineHit){
+    const line = { x: 0, y: 26, w: W, h: 12 };
+    for (const p of G.players){
+      if (p.hp > 0 && overlap(p, line)){ G.redLineHit = true; startFinalDialogue(); return; }
+    }
+  }
+}
+
+function updatePause(){
+  if (pressed.has('escape') || pressed.has('p')){ G.paused = false; return; }
+  if (pressed.has('arrowdown')) G.pauseSel = (G.pauseSel + 1) % 2;
+  if (pressed.has('arrowup')) G.pauseSel = (G.pauseSel + 1) % 2;
+  const optY = [430, 500];
+  for (let i = 0; i < 2; i++){
+    if (Math.abs(mouse.y - optY[i]) < 26 && mouse.leftEdge){
+      if (i === 0) G.paused = false;
+      else { G.paused = false; G.state = 'menu'; }
+    }
+  }
+  if (pressed.has('enter') || pressed.has(' ')){
+    if (G.pauseSel === 0) G.paused = false;
+    else { G.paused = false; G.state = 'menu'; }
+  }
+}
+
+/* ---------- МЕНЮ ---------- */
+const MENU = [
+  { id: 'play', label: 'ИГРАТЬ' },
+  { id: 'coop', label: 'ИГРА ВДВОЕМ' },
+  { id: 'records', label: 'РЕКОРДЫ' },
+  { id: 'story', label: 'СЮЖЕТ' },
+  { id: 'bosses', label: 'БОССЫ' },
+];
+function menuRects(){
+  const startY = 430, gap = 62;
+  return MENU.map((it, i) => ({
+    id: it.id, label: it.label,
+    x: W / 2 - 170, y: startY + i * gap - 24, w: 340, h: 48,
+    cy: startY + i * gap
+  }));
+}
+function updateMenu(){
+  const r = menuRects();
+  if (pressed.has('arrowdown')) G.menuSel = (G.menuSel + 1) % r.length;
+  if (pressed.has('arrowup')) G.menuSel = (G.menuSel - 1 + r.length) % r.length;
+  for (let i = 0; i < r.length; i++){
+    if (mouse.x >= r[i].x && mouse.x <= r[i].x + r[i].w &&
+        mouse.y >= r[i].y && mouse.y <= r[i].y + r[i].h){
+      G.menuSel = i;
+      if (mouse.leftEdge) activateMenu(r[i].id);
+    }
+  }
+  if (pressed.has('enter') || pressed.has(' ')) activateMenu(r[G.menuSel].id);
+  if (mouse.leftEdge && mouse.y < 260){
+    G.titleClicks++;
+    if (G.titleClicks === 7){
+      toast('ПАСХАЛКА: РЫЖИЙ ВИДИТ ТЕБЯ. ОН ВСЕГДА ТЕБЯ ВИДЕЛ.', 320);
+      G.titleClicks = 0;
+    }
+  }
+}
+function activateMenu(id){
+  if (id === 'play') startGame(false);
+  else if (id === 'coop') startGame(true);
+  else if (id === 'records') G.state = 'records';
+  else if (id === 'story') G.state = 'story';
+  else if (id === 'bosses') G.state = 'bosses';
+}
+function startGame(twoPlayer){
+  G.twoPlayer = twoPlayer;
+  G.players = [createPlayer(0, 60, FLOOR_Y - 30)];
+  if (twoPlayer) G.players.push(createPlayer(1, 110, FLOOR_Y - 30));
+  G.players.forEach(p => { p.maxHp = 3; p.hp = 3; });
+  G.runTime = 0;
+  G.secretsFound = 0;
+  G.victory = false;
+  G.paused = false;
+  G.respawnT = 0;
+  G.flashT = 0;
+  loadRoom(0);
+  G.state = 'play';
+  toast('КОМНАТА 0 — ОБУЧЕНИЕ', 150);
+}
+
+/* ============================================================
+   РЕНДЕР
+   ============================================================ */
+function drawHeart(x, y, px, filled){
+  const map = [
+    [0,1,1,0,1,1,0],
+    [1,1,1,1,1,1,1],
+    [1,1,1,1,1,1,1],
+    [0,1,1,1,1,1,0],
+    [0,0,1,1,1,0,0],
+    [0,0,0,1,0,0,0],
+  ];
+  const g = (r, c) => (r >= 0 && r < 6 && c >= 0 && c < 7) ? map[r][c] : 0;
+  for (let r = 0; r < 6; r++){
+    for (let c = 0; c < 7; c++){
+      if (!map[r][c]) continue;
+      const edge = !g(r-1,c) || !g(r+1,c) || !g(r,c-1) || !g(r,c+1);
+      let col;
+      if (filled) col = edge ? '#fff' : '#000';
+      else col = edge ? '#444' : '#000';
+      ctx.fillStyle = col;
+      ctx.fillRect(x + c * px, y + r * px, px, px);
+    }
+  }
+}
+function drawHeartsRow(cx, cy, hp, maxHp, align){
+  const px = 3;
+  const w = 7 * px, h = 6 * px, gap = 8;
+  const total = maxHp * w + (maxHp - 1) * gap;
+  let sx = cx;
+  if (align === 'center') sx = cx - total / 2;
+  else if (align === 'right') sx = cx - total;
+  for (let i = 0; i < maxHp; i++){
+    drawHeart(sx + i * (w + gap), cy - h / 2, px, i < hp);
+  }
+}
+function drawBorder(){
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(4, 4, W - 8, H - 8);
+}
+function drawPlayer(p){
+  if (p.hp <= 0) return;
+  if (p.invuln > 0 && Math.floor(p.invuln / 4) % 2 === 0) return;
+  const bob = p.onGround && Math.abs(p.vx) > 0.5 ? Math.sin(p.anim * 0.3) * 1.5 : 0;
+  ctx.fillStyle = p.fill;
+  ctx.fillRect(p.x, p.y + bob, p.w, p.h);
+  ctx.strokeStyle = p.stroke;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(p.x + 1.5, p.y + bob + 1.5, p.w - 3, p.h - 3);
+  const eyeCol = p.index === 0 ? '#fff' : '#000';
+  ctx.fillStyle = eyeCol;
+  const ex = p.x + (p.facing > 0 ? p.w - 10 : 4);
+  ctx.fillRect(ex, p.y + 8 + bob, 5, 5);
+  if (p.dashT > 0){
+    ctx.globalAlpha = 0.5;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(p.x - p.facing * 12, p.y + 2, p.w, p.h - 4);
+    ctx.globalAlpha = 1;
+  }
+}
+function drawBoss(){
+  const b = G.boss;
+  if (!b) return;
+  if (b.dying && Math.floor(b.deathT / 4) % 2 === 0) return;
+  let shake = 0;
+  if (b.st === 'tele' || (b.st === 'idle' && b.type === 'logo')) shake = Math.sin(b.t * 1.6) * 2.5;
+  if (b.flash > 0) shake += rnd(-3, 3);
+  const bx = b.x + shake;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(bx, b.y, b.w, b.h);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(bx + 1.5, b.y + 1.5, b.w - 3, b.h - 3);
+  ctx.fillStyle = '#fff';
+  if (b.type === 'logo'){
+    const eo = b.face > 0 ? b.w - 24 : 12;
+    ctx.fillRect(bx + eo, b.y + 22, 12, 10);
+    ctx.fillRect(bx + eo + (b.face > 0 ? -18 : 18), b.y + 22, 12, 10);
+  } else if (b.type === 'ti'){
+    ctx.fillRect(bx + 12, b.y + 22, 10, 10);
+    ctx.fillRect(bx + 27, b.y + 18, 10, 10);
+    ctx.fillRect(bx + 42, b.y + 22, 10, 10);
+  } else {
+    ctx.fillRect(bx + b.w / 2 - 8, b.y + 12, 16, 12);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(bx + b.w / 2 - 3, b.y + 15, 6, 6);
+  }
+  if (b.st === 'tele'){
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.moveTo(bx + b.w / 2, b.y + b.h / 2);
+    ctx.lineTo(bx + b.w / 2 + b.face * 400, b.y + b.h / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+function drawRoom(){
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  for (const s of G.solids){
+    if (s.vis === 'plat'){
+      ctx.fillStyle = '#000';
+      ctx.fillRect(s.x, s.y, s.w, s.h);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(s.x + 1, s.y + 1, s.w - 2, s.h - 2);
+    } else if (s.vis === 'ceil'){
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, s.y + s.h);
+      ctx.lineTo(W, s.y + s.h);
+      ctx.stroke();
+    }
+  }
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, FLOOR_Y);
+  ctx.lineTo(W, FLOOR_Y);
+  ctx.stroke();
+  if (G.door){
+    box(G.door.x, G.door.y, G.door.w, G.door.h, '#000', '#fff', 3);
+    drawText('→', G.door.x + G.door.w / 2, G.door.y + G.door.h / 2, 3, '#fff', 'center');
+  }
+  if (G.room === 4){
+    const pulse = 3 + Math.sin(performance.now() * 0.006) * 2;
+    ctx.fillStyle = '#ff2b2b';
+    ctx.fillRect(0, 26 - pulse / 2, W, 6 + pulse);
+    ctx.fillStyle = 'rgba(255,43,43,0.25)';
+    ctx.fillRect(0, 20, W, 20);
+  }
+  for (const b of G.bullets){
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(b.x - b.r, b.y - b.r, b.r * 2, b.r * 2);
+  }
+  for (const b of G.ebullets){
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.fillStyle = '#000';
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+  drawBoss();
+  for (const p of G.players) drawPlayer(p);
+  for (const p of G.particles){
+    const a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, p.size, p.size);
+    ctx.globalAlpha = 1;
+  }
+}
+function drawHUD(){
+  drawText('ВРЕМЯ ' + fmt(G.runTime / 60), W / 2, 30, 1.6, '#fff', 'center');
+  drawTouchControls();
+}
+
+/* ============================================================
+   ГЛАВНЫЙ ЦИКЛ
+   ============================================================ */
+const mouse = { x: 400, y: 400, left: false, right: false, leftEdge: false, rightEdge: false };
+cv.addEventListener('mousemove', e => { const p = mpos(e); mouse.x = p.x; mouse.y = p.y; });
+cv.addEventListener('mousedown', e => {
+  e.preventDefault();
+  if (e.button === 0){ mouse.left = true; mouse.leftEdge = true; }
+  if (e.button === 2){ mouse.right = true; mouse.rightEdge = true; }
+});
+window.addEventListener('mouseup', e => {
+  if (e.button === 0) mouse.left = false;
+  if (e.button === 2) mouse.right = false;
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+function loop(){
+  // сброс разовых событий
+  pressed.clear();
+  mouse.leftEdge = false;
+  mouse.rightEdge = false;
+
+  if (G.state === 'play') updatePlay();
+  else if (G.state === 'pause') updatePause();
+  else if (G.state === 'menu') updateMenu();
+  else if (G.state === 'dialogue') updateDialogue();
+
+  // отрисовка
+  if (G.state === 'play' || G.state === 'pause') drawRoom();
+  else if (G.state === 'menu'){ /* меню рисуется отдельно — см. ниже */ }
+  if (G.state !== 'menu') drawHUD();
+  drawBorder();
+
+  if (G.msgT > 0){
+    G.msgT--;
+    drawText(G.msg, W / 2, 120, 2, '#fff', 'center');
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+  </html>
